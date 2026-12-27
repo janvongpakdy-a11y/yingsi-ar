@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="th">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>ยิงสี AR</title>
+<style>
+*{box-sizing:border-box;margin:0;font-family:system-ui,sans-serif;user-select:none;-webkit-user-select:none}
+body{background:#14213d;color:#fff;height:100dvh;overflow:hidden;touch-action:manipulation}
+video{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+.s{position:fixed;inset:0;z-index:2;overflow:auto;padding:32px 20px;background:#14213d;display:none;text-align:center}
+.s.on{display:block}
+h1{font-size:3rem;color:#ffd60a;margin-bottom:16px}
+p{margin:12px 0;line-height:1.6}
+input,button{font-size:1.1rem;font-weight:700;border:0;border-radius:12px}
+input{width:100%;padding:14px;margin-top:10px;text-align:center}
+.b{width:100%;padding:16px;margin-top:12px;background:#ffd60a;color:#14213d}
+.b.alt{background:#fff}
+#code{font-size:3.5rem;font-weight:900;letter-spacing:8px}
+.p{padding:12px;margin:8px 0;border-radius:12px;font-weight:700;text-shadow:0 1px 3px #000}
+#hud{display:none;text-shadow:0 2px 4px #000;font-weight:800}
+#time{position:fixed;top:calc(10px + env(safe-area-inset-top));width:100%;text-align:center;font-size:1.6rem}
+#board{position:fixed;top:calc(48px + env(safe-area-inset-top));left:12px}
+#hpbox{position:fixed;left:16px;bottom:calc(24px + env(safe-area-inset-bottom));width:40%;font-size:1.3rem}
+#bar{height:14px;background:#2dc653;border-radius:7px}
+#ammo{position:fixed;right:24px;bottom:calc(150px + env(safe-area-inset-bottom));font-size:2rem}
+#fire,#reload{position:fixed;border-radius:50%;color:#fff;border:4px solid #fff;touch-action:none}
+#fire{right:20px;bottom:calc(24px + env(safe-area-inset-bottom));width:110px;height:110px;background:#e63946cc;font-size:1.5rem}
+#reload{right:145px;bottom:calc(30px + env(safe-area-inset-bottom));width:64px;height:64px;background:#000a;font-size:1.8rem}
+#aim{position:fixed;top:50%;left:50%;width:44px;height:44px;margin:-22px;border:2px solid #fff;border-radius:50%}
+#aim:after{content:"";position:absolute;top:18px;left:18px;width:4px;height:4px;background:#fff;border-radius:50%}
+#aim.hit{border-color:#ffd60a;background:#ffd60a88;transform:scale(1.4)}
+#msg{position:fixed;top:62%;width:100%;text-align:center;font-size:1.8rem}
+#flash{position:fixed;inset:0;pointer-events:none}
+</style>
+<body>
+<video id="v" playsinline muted></video>
+<div class="s on" id="home">
+<h1>ยิงสี AR</h1><p><b>v2 ห้องเพื่อน</b></p>
+<input id="name" placeholder="ชื่อของคุณ" maxlength="12">
+<button class="b" id="create">สร้างห้อง</button>
+<input id="join" placeholder="รหัสห้อง 4 ตัว" maxlength="4" inputmode="numeric">
+<button class="b alt" id="enter">เข้าห้องเพื่อน</button>
+<p id="err" role="alert"></p>
+</div>
+<div class="s" id="lobby">
+<p>รหัสห้อง</p><div id="code"></div>
+<p>แตะชื่อเพื่อนเพื่อสแกนตัว (เล่น 2 คนไม่ต้องสแกน)</p>
+<div id="list"></div>
+<button class="b" id="start">เริ่มเกม</button>
+<p id="note"></p>
+</div>
+<div id="hud">
+<div id="flash"></div><div id="time"></div><div id="board"></div><div id="aim"></div><div id="msg"></div>
+<div id="hpbox"><span id="hp"></span><div id="bar"></div></div>
+<div id="ammo"></div>
+<button id="reload" aria-label="บรรจุกระสุน">↻</button><button id="fire">ยิง</button>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const C=[['แดง','#e63946',0],['เขียว','#2dc653',125],['น้ำเงิน','#1e6fff',220],['ชมพู','#ff3dbe',320]];
+const PRE='yingsi-ar-7f3k-';
+let peer,host,conn,conns={},S={players:{},on:false,end:0},me,ammo=10,loading=false,last=0,ac,offset=0;
+const show=id=>{document.querySelectorAll('.s').forEach(e=>e.classList.toggle('on',e.id===id));$('hud').style.display=id?'none':'block'};
+const err=t=>{$('err').textContent=t;show('home')};
+const nm=()=>$('name').value.trim()||'ผู้เล่น';
+async function media(){
+ac=ac||new AudioContext();
+if(!$('v').srcObject)$('v').srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+await $('v').play()}
+function add(id,name){const used=Object.values(S.players).map(p=>p.c),c=[0,1,2,3].find(i=>!used.includes(i));
+if(c===undefined||S.on)return false;S.players[id]={name,c,hp:100,k:0};return true}
+function sync(){const d={S,now:Date.now()};Object.values(conns).forEach(c=>c.send(d));render()}
+function handle(id,m){
+const p=S.players[id];if(!p)return;
+const t=Object.values(S.players).find(x=>x.c===m.c&&x!==p);
+if(!S.on||p.hp<=0||!t||t.hp<=0)return;
+t.hp-=10;
+if(t.hp<=0){p.k++;setTimeout(()=>{t.hp=100;sync()},5000)}
+sync()}
+$('create').onclick=async()=>{
+try{await media()}catch(e){return err('เปิดกล้องไม่ได้ กดอนุญาตกล้องแล้วลองใหม่')}
+const code=String(1000+Math.random()*9000|0);
+if(peer)peer.destroy();
+host=true;S={players:{},on:false,end:0};conns={};me='host';add(me,nm());
+peer=new Peer(PRE+code);
+peer.on('open',()=>{$('code').textContent=code;show('lobby');render()});
+peer.on('error',()=>err('สร้างห้องไม่ได้ ลองกดใหม่อีกครั้ง'));
+peer.on('connection',c=>{
+c.on('data',m=>{
+if(m.name!==undefined){if(!add(c.peer,m.name)){c.send({full:1});return}conns[c.peer]=c;sync()}
+else handle(c.peer,m)});
+c.on('close',()=>{delete conns[c.peer];delete S.players[c.peer];sync()})})};
+$('enter').onclick=async()=>{
+try{await media()}catch(e){return err('เปิดกล้องไม่ได้ กดอนุญาตกล้องแล้วลองใหม่')}
+const code=$('join').value.trim();
+if(code.length!==4)return err('ใส่รหัสห้องให้ครบ 4 ตัว');
+if(peer)peer.destroy();
+host=false;peer=new Peer();$('err').textContent='กำลังเข้าห้อง...';
+peer.on('error',()=>err('ไม่พบห้องหรือเชื่อมต่อไม่ได้ ตรวจรหัสและอินเทอร์เน็ต'));
+peer.on('open',id=>{me=id;conn=peer.connect(PRE+code,{reliable:true});
+conn.on('open',()=>conn.send({name:nm()}));
+conn.on('data',d=>{if(d.full)return err('ห้องเต็มหรือเกมเริ่มแล้ว');
+S=d.S;offset=d.now-Date.now();if(!$('lobby').classList.contains('on')&&$('hud').style.display!=='block'){$('code').textContent=code;show('lobby')}render()});
+conn.on('close',()=>{S.on=false;err('หลุดจากห้อง')})})};
+$('start').onclick=()=>{
+if(!model){$('note').textContent='กำลังโหลดตัวจับคน รอสักครู่';return}
+if(Object.keys(S.players).length<2){$('note').textContent='ต้องมีผู้เล่นอย่างน้อย 2 คน';return}
+Object.values(S.players).forEach(p=>{p.hp=100;p.k=0});
+S.on=true;S.end=Date.now()+180000;sync();
+setTimeout(()=>{S.on=false;sync()},180000)};
+let was=false,oldHp=100;
+function render(){
+const p=S.players[me];if(!p)return;
+const all=Object.values(S.players).sort((a,b)=>b.k-a.k);
+if(S.on&&!was){scan=null;$('fire').textContent='ยิง';ammo=10;loading=false;oldHp=100;$('msg').textContent='';show()}
+if(!S.on&&was){show('lobby');$('note').textContent='จบเกม ชนะ: '+all.filter(x=>x.k===all[0].k).map(x=>x.name+' ('+x.k+')').join(', ')}
+was=S.on;
+$('list').replaceChildren(...all.map(x=>{const d=document.createElement('div');d.className='p';d.style.background=C[x.c][1];d.textContent=x.name+(x===p?' (คุณ)':'')+(x===p?'':scans[x.c]?' ✓ สแกนแล้ว':' แตะเพื่อสแกน');if(x!==p)d.onclick=()=>{scan=x.c;show();$('fire').textContent='สแกน';$('msg').textContent='เล็งทั้งตัว '+x.name};return d}));
+$('start').style.display=host?'block':'none';
+if(!host&&!S.on&&!$('note').textContent)$('note').textContent='รอเจ้าของห้องกดเริ่ม';
+$('board').replaceChildren(...all.map(x=>{const d=document.createElement('div');d.style.color=C[x.c][1];d.textContent=x.name+' '+x.k;return d}));
+$('hp').textContent='HP '+p.hp;$('bar').style.width=p.hp+'%';
+if(p.hp<oldHp){$('flash').style.background='#f003';navigator.vibrate&&navigator.vibrate(150);setTimeout(()=>$('flash').style.background='',200)}
+if(p.hp<=0)$('msg').textContent='คุณตาย รอ 5 วินาที';else if(oldHp<=0)$('msg').textContent='';
+oldHp=p.hp;$('ammo').textContent=ammo+'/10'}
+setInterval(()=>{if(!S.on)return;const s=Math.max(0,Math.ceil((S.end-Date.now()-(host?0:offset))/1000));$('time').textContent=Math.floor(s/60)+':'+String(s%60).padStart(2,'0')},250);
+let model,people=[],scan=null;const scans={};
+const loadModel=()=>cocoSsd.load({base:'lite_mobilenet_v2'}).then(m=>{model=m;detect()}).catch(()=>{$('note').textContent='โหลดตัวจับคนไม่ได้ เช็กอินเทอร์เน็ตแล้วรีเฟรช'});
+async function detect(){
+if($('v').videoWidth){try{people=(await model.detect($('v'))).filter(o=>o.class==='person'&&o.score>.5)}catch(e){}}
+setTimeout(detect,120)}
+loadModel();
+const cv=document.createElement('canvas');cv.width=cv.height=20;const g=cv.getContext('2d',{willReadFrequently:true});
+function aimed(){const x=$('v').videoWidth/2,y=$('v').videoHeight/2;
+return people.map(o=>o.bbox).find(([a,b,w,h])=>x>a&&x<a+w&&y>b&&y<b+h)}
+function look([x,y,w,h]){g.drawImage($('v'),x+w*.3,y+h*.22,w*.4,h*.3,0,0,20,20);
+const d=g.getImageData(0,0,20,20).data,n=Array(15).fill(0);
+for(let i=0;i<d.length;i+=4){const r=d[i],G=d[i+1],b=d[i+2],max=Math.max(r,G,b),c=max-Math.min(r,G,b);
+let k;if(max<60)k=12;else if(c/max<.25)k=max>170?13:14;else{let u=max===r?((G-b)/c)%6:max===G?(b-r)/c+2:(r-G)/c+4;k=((u*60+360)%360)/30|0}
+n[k]+=1/400}return n}
+function target(){const box=aimed();if(!box)return;
+const foes=Object.values(S.players).filter(x=>x!==S.players[me]&&x.hp>0);
+if(Object.keys(S.players).length===2)return foes[0]&&foes[0].c;
+const s=look(box);let best,score=.35;
+foes.forEach(f=>{if(!scans[f.c])return;const q=s.reduce((t,v,i)=>t+Math.min(v,scans[f.c][i]),0);if(q>score){score=q;best=f.c}});
+return best}
+function beep(f){const o=ac.createOscillator(),n=ac.createGain();o.type='square';o.frequency.value=f;n.gain.setValueAtTime(.15,ac.currentTime);n.gain.exponentialRampToValueAtTime(.001,ac.currentTime+.12);o.connect(n).connect(ac.destination);o.start();o.stop(ac.currentTime+.12)}
+function reload(){if(loading||ammo===10)return;loading=true;$('msg').textContent='กำลังบรรจุกระสุน';
+setTimeout(()=>{ammo=10;loading=false;$('msg').textContent='';$('ammo').textContent='10/10'},1500)}
+$('reload').onpointerdown=reload;
+$('fire').onpointerdown=()=>{
+const p=S.players[me];
+if(scan!==null){const box=aimed();if(!box){$('msg').textContent='ยังไม่เจอคน ถอยให้เห็นตัว';return}scans[scan]=look(box);scan=null;$('fire').textContent='ยิง';$('msg').textContent='';show('lobby');return render()}
+if(!S.on||!p||p.hp<=0||loading||Date.now()-last<300)return;
+if(!ammo)return reload();
+last=Date.now();ammo--;$('ammo').textContent=ammo+'/10';
+const c=target();beep(c===undefined?220:880);
+if(c!==undefined){$('aim').className='hit';setTimeout(()=>$('aim').className='',150);host?handle(me,{c}):conn.send({c})}
+if(!ammo)reload()};
+</script>
+</body>
+</html>
